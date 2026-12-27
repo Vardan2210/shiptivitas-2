@@ -5,6 +5,16 @@ const app = express();
 
 app.use(express.json());
 
+app.use((req, res, next) => {
+  res.header('Access-Control-Allow-Origin', '*');
+  res.header('Access-Control-Allow-Methods', 'GET,PUT,OPTIONS');
+  res.header('Access-Control-Allow-Headers', 'Content-Type');
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(200);
+  }
+  return next();
+});
+
 app.get('/', (req, res) => {
   return res.status(200).send({'message': 'SHIPTIVITY API. Read documentation to see API docs'});
 });
@@ -114,21 +124,114 @@ app.get('/api/v1/clients/:id', (req, res) => {
  *      priority (optional): integer,
  *
  */
+/**
+ * Move a client between swimlanes and/or to a new priority.
+ * Priority 1 is the top of a lane. Priorities stay unique and contiguous per status.
+ * @param {number} clientId
+ * @param {string | undefined} nextStatus
+ * @param {number | undefined} nextPriority
+ */
+const moveClient = db.transaction((clientId, nextStatus, nextPriority) => {
+  const client = db.prepare('select * from clients where id = ?').get(clientId);
+  const currentStatus = client.status;
+  const currentPriority = client.priority;
+  const statusChanging = nextStatus !== undefined && nextStatus !== currentStatus;
+  const priorityProvided = nextPriority !== undefined;
+
+  if (!statusChanging && !priorityProvided) {
+    return;
+  }
+  if (!statusChanging && nextPriority === currentPriority) {
+    return;
+  }
+
+  const targetStatus = statusChanging ? nextStatus : currentStatus;
+
+  if (statusChanging) {
+    db.prepare(`
+      update clients
+      set priority = priority - 1
+      where status = ? and priority > ?
+    `).run(currentStatus, currentPriority);
+
+    const destinationCount = db.prepare(
+      'select count(*) as count from clients where status = ?'
+    ).get(targetStatus).count;
+    let priority = priorityProvided ? nextPriority : destinationCount + 1;
+    if (priority > destinationCount + 1) {
+      priority = destinationCount + 1;
+    }
+
+    db.prepare(`
+      update clients
+      set priority = priority + 1
+      where status = ? and priority >= ?
+    `).run(targetStatus, priority);
+
+    db.prepare('update clients set status = ?, priority = ? where id = ?')
+      .run(targetStatus, priority, clientId);
+    return;
+  }
+
+  const laneCount = db.prepare(
+    'select count(*) as count from clients where status = ?'
+  ).get(currentStatus).count;
+  let priority = nextPriority;
+  if (priority > laneCount) {
+    priority = laneCount;
+  }
+  if (priority === currentPriority) {
+    return;
+  }
+
+  if (priority < currentPriority) {
+    db.prepare(`
+      update clients
+      set priority = priority + 1
+      where status = ? and priority >= ? and priority < ?
+    `).run(currentStatus, priority, currentPriority);
+  } else {
+    db.prepare(`
+      update clients
+      set priority = priority - 1
+      where status = ? and priority > ? and priority <= ?
+    `).run(currentStatus, currentPriority, priority);
+  }
+
+  db.prepare('update clients set priority = ? where id = ?').run(priority, clientId);
+});
+
 app.put('/api/v1/clients/:id', (req, res) => {
   const id = parseInt(req.params.id , 10);
   const { valid, messageObj } = validateId(id);
   if (!valid) {
-    res.status(400).send(messageObj);
+    return res.status(400).send(messageObj);
   }
 
   let { status, priority } = req.body;
-  let clients = db.prepare('select * from clients').all();
-  const client = clients.find(client => client.id === id);
 
-  /* ---------- Update code below ----------*/
+  if (status !== undefined && status !== 'backlog' && status !== 'in-progress' && status !== 'complete') {
+    return res.status(400).send({
+      'message': 'Invalid status provided.',
+      'long_message': 'Status can only be one of the following: [backlog | in-progress | complete].',
+    });
+  }
 
+  if (priority !== undefined && priority !== null) {
+    priority = Number(priority);
+    if (!Number.isInteger(priority) || priority < 1) {
+      return res.status(400).send({
+        'message': 'Invalid priority provided.',
+        'long_message': 'Priority can only be positive integer.',
+      });
+    }
+  } else {
+    priority = undefined;
+  }
 
+  moveClient(id, status, priority);
 
+  const clients = db.prepare('select * from clients').all();
   return res.status(200).send(clients);
 });
 
